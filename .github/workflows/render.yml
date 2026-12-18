@@ -1,0 +1,155 @@
+name: Render video
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: "Số khung hình mỗi máy (tối đa 20 máy chạy song song)"
+        default: "380"
+      max_mb:
+        description: "Giới hạn dung lượng MB (0 = giữ nguyên chất lượng)"
+        default: "0"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total: ${{ steps.plan.outputs.total }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Giải nén project.zip
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip -d "$GITHUB_WORKSPACE"
+          ls project
+      - name: Cài thư viện
+        run: npm ci --prefix project --no-audit --no-fund
+      - name: Kiểm tra đủ file và chia đoạn
+        id: plan
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          set -euo pipefail
+          TOTAL=$(node project/render.cjs info | python3 -c 'import json,sys; print(json.load(sys.stdin)["total"])')
+          export TOTAL
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math, os
+          total = int(os.environ["TOTAL"])
+          chunk = max(1, int(os.environ["CHUNK"]), math.ceil(total / 20))
+          jobs = [{"id": f"{i:02d}", "first": a, "count": min(chunk, total - a)} for i, a in enumerate(range(0, total, chunk))]
+          assert len(jobs) <= 20 and sum(j["count"] for j in jobs) == total
+          print("matrix=" + json.dumps({"include": jobs}))
+          print(f"total={total}")
+          PY
+          cat "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Giải nén project.zip
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip -d "$GITHUB_WORKSPACE"
+      - name: Cài thư viện và ffmpeg
+        run: |
+          set -euo pipefail
+          npm ci --prefix project --no-audit --no-fund
+          command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+      - name: Render đoạn ${{ matrix.id }}
+        env:
+          ID: ${{ matrix.id }}
+          FIRST: ${{ matrix.first }}
+          COUNT: ${{ matrix.count }}
+        run: |
+          set -uo pipefail
+          mkdir -p chunks logs
+          HALF=$(( (COUNT + 1) / 2 ))
+          node project/render.cjs chunk "chunks/${ID}a.mp4" 1920 1080 "$FIRST" "$HALF" > logs/a.txt 2>&1 &
+          PA=$!
+          PB=""
+          if [ "$COUNT" -gt "$HALF" ]; then
+            node project/render.cjs chunk "chunks/${ID}b.mp4" 1920 1080 "$((FIRST + HALF))" "$((COUNT - HALF))" > logs/b.txt 2>&1 &
+            PB=$!
+          fi
+          OK=0
+          wait "$PA" || OK=1
+          if [ -n "$PB" ]; then wait "$PB" || OK=1; fi
+          for f in logs/*.txt; do echo "== $f"; tail -n 25 "$f"; done
+          if [ "$OK" -ne 0 ]; then echo "::error::Render đoạn $ID bị lỗi, xem log ở trên"; exit 1; fi
+          N=0
+          for f in chunks/*.mp4; do
+            K=$(ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$f" | tr -dc '0-9')
+            N=$((N + K))
+          done
+          if [ "$N" -ne "$COUNT" ]; then echo "::error::Đoạn $ID có $N khung, cần $COUNT"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.id }}
+          path: chunks/*.mp4
+          retention-days: 1
+          compression-level: 0
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Giải nén project.zip
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip -d "$GITHUB_WORKSPACE"
+          command -v ffmpeg || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Ghép đoạn và lồng giọng đọc
+        env:
+          TOTAL: ${{ needs.plan.outputs.total }}
+          MAX_MB: ${{ inputs.max_mb }}
+        run: |
+          set -euo pipefail
+          frames() { ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$1" | tr -dc '0-9'; }
+          mkdir -p final
+          for f in $(ls chunks/*.mp4 | sort); do echo "file '$PWD/$f'"; done > list.txt
+          ffmpeg -v error -y -f concat -safe 0 -i list.txt -c copy joined.mp4
+          N=$(frames joined.mp4)
+          if [ "$N" -ne "$TOTAL" ]; then echo "::error::Ghép được $N khung, cần $TOTAL"; exit 1; fi
+          DUR=$(python3 -c "print($TOTAL / 30)")
+          OUT=final/5-nam-khong-giat.mp4
+          ffmpeg -v error -y -i joined.mp4 -i project/voice.mp3 -map 0:v -map 1:a -c:v copy -af apad -c:a aac -b:a 192k -t "$DUR" -movflags +faststart "$OUT"
+          SIZE=$(stat -c %s "$OUT")
+          if [ "$MAX_MB" -gt 0 ] && [ "$SIZE" -gt $((MAX_MB * 1000000)) ]; then
+            RATE=$(python3 -c "print(int($MAX_MB * 8e6 * 0.97 / $DUR - 192000))")
+            if [ "$RATE" -lt 300000 ]; then echo "::error::max_mb quá nhỏ cho video này"; exit 1; fi
+            ffmpeg -v error -y -i joined.mp4 -c:v libx264 -preset medium -b:v "$RATE" -pass 1 -an -f null /dev/null
+            ffmpeg -v error -y -i joined.mp4 -i project/voice.mp3 -map 0:v -map 1:a -c:v libx264 -preset medium -b:v "$RATE" -pass 2 -pix_fmt yuv420p -af apad -c:a aac -b:a 192k -t "$DUR" -movflags +faststart "$OUT"
+          fi
+          F=$(frames "$OUT")
+          D=$((F - TOTAL)); if [ "${D#-}" -gt 2 ]; then echo "::warning::Bản cuối có $F khung, dự kiến $TOTAL"; fi
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,duration -of default=nw=1 "$OUT"
+          ls -lh final
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 5-nam-khong-giat
+          path: final/*.mp4
+          if-no-files-found: warn
+          compression-level: 0
